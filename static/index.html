@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Invoice Review</title>
+<style>
+  :root { --ink:#1b2430; --mute:#68737f; --line:#d8dde3; --bg:#f4f5f2; --card:#fff; --ok:#1f7a4d; --warn:#a15c00; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; flex-wrap:wrap; gap:16px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  h1 { font-size:18px; margin:0; }
+  #stats { color:var(--mute); margin-left:auto; }
+  #demo { background:#fff3d6; color:var(--warn); padding:6px 20px; }
+  main { display:grid; grid-template-columns:260px 1fr 360px; gap:12px; padding:12px; height:calc(100vh - 100px); }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; overflow:auto; padding:12px; }
+  .doc { display:block; width:100%; text-align:left; background:none; border:0; border-bottom:1px solid var(--line); padding:8px 4px; cursor:pointer; font:inherit; color:inherit; }
+  .doc.on { background:#e8eef5; }
+  .status { display:block; font-size:12px; color:var(--mute); }
+  .needs_review .status { color:var(--warn); font-weight:600; }
+  .written .status { color:var(--ok); }
+  iframe { width:100%; height:100%; border:0; }
+  label { display:block; font-size:12px; color:var(--mute); margin-top:8px; }
+  input, textarea { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  textarea { min-height:90px; }
+  ul { color:var(--warn); padding-left:18px; }
+  .actions { display:flex; gap:8px; margin-top:12px; }
+  button.act { padding:8px 16px; border-radius:6px; border:1px solid var(--line); background:var(--card); cursor:pointer; font:inherit; }
+  button.go { background:var(--ok); border-color:var(--ok); color:#fff; }
+  #msg { color:var(--warn); margin-top:8px; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; height:auto; } iframe { height:60vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Invoice Review</h1>
+  <input type="file" id="files" accept=".pdf,.txt" multiple style="width:auto">
+  <span id="stats"></span>
+</header>
+<div id="demo" hidden>Demo mode: no API key set, so only the sample invoices can be read.</div>
+<main>
+  <section id="list" aria-label="Documents"></section>
+  <section aria-label="Original document"><iframe id="viewer" title="Original document"></iframe></section>
+  <section id="form" aria-label="Extracted fields">Upload an invoice, then pick it from the list.</section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);  // text only, never innerHTML
+  node.append(...children);
+  return node;
+};
+let current = null, openedAt = 0;
+
+async function api(url, options) {
+  const res = await fetch(url, options);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof body.detail === 'string' ? body.detail : 'request failed (' + res.status + ')');
+  return body;
+}
+
+async function refresh() {
+  const [docs, r] = await Promise.all([api('/documents'), api('/report')]);
+  $('demo').hidden = r.extractor !== 'demo-parser';
+  $('stats').textContent = `${r.documents} documents · ${r.straight_through} straight through · ${r.waiting_for_review} to review · ${r.fields_corrected} fields corrected`;
+  $('list').replaceChildren(...docs.map((d) => el('button', {
+    className: `doc ${d.status}${d.id === current ? ' on' : ''}`, onclick: () => open(d.id),
+  }, d.filename, el('span', { className: 'status', textContent: d.status.replace('_', ' ') }))));
+}
+
+async function open(id) {
+  const doc = await api('/documents/' + id);
+  current = id; openedAt = Date.now();
+  $('viewer').src = `/documents/${id}/file`;
+  const data = doc.final || doc.extracted || {};
+  const inputs = {};
+  const fields = [['vendor_name', 'Vendor'], ['invoice_number', 'Invoice number'], ['invoice_date', 'Invoice date (YYYY-MM-DD)'],
+    ['due_date', 'Due date (YYYY-MM-DD)'], ['tax', 'Tax'], ['total', 'Total']];
+  const rows = fields.map(([key, name]) => {
+    inputs[key] = el('input', { value: data[key] ?? '' });
+    return el('label', {}, name, inputs[key]);
+  });
+  const items = el('textarea', { value: (data.line_items || []).map((i) => `${i.description} | ${i.amount}`).join('\n') });
+  const msg = el('div', { id: 'msg', role: 'status' });
+
+  const collect = () => {
+    const out = {};
+    for (const [key, input] of Object.entries(inputs)) out[key] = input.value.trim() || null;
+    out.tax = out.tax ?? '0';
+    out.line_items = items.value.split('\n').filter((l) => l.trim()).map((line) => {
+      const cut = line.lastIndexOf('|');
+      return { description: line.slice(0, cut).trim(), amount: line.slice(cut + 1).trim() };
+    });
+    return out;
+  };
+  const act = (path, body) => async () => {
+    try {
+      await api(`/documents/${id}/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body()) });
+      await open(id);
+    } catch (error) { msg.textContent = error.message; }
+  };
+  const buttons = doc.status === 'needs_review'
+    ? [el('button', { className: 'act go', textContent: 'Approve', onclick: act('approve', () => ({ data: collect(), seconds: Math.round((Date.now() - openedAt) / 1000) })) }),
+       el('button', { className: 'act', textContent: 'Reject', onclick: act('reject', () => ({})) })]
+    : doc.status === 'approved'
+      ? [el('button', { className: 'act', textContent: 'Retry write', onclick: act('retry-write', () => ({})) })]
+      : [];
+
+  $('form').replaceChildren(
+    el('strong', { textContent: doc.status.replace('_', ' ') }),
+    el('ul', {}, ...(doc.status === 'needs_review' ? doc.reasons : []).map((r) => el('li', { textContent: r }))),
+    ...rows, el('label', {}, 'Line items (description | amount)', items),
+    el('div', { className: 'actions' }, ...buttons), msg);
+  await refresh();
+}
+
+$('files').onchange = async (event) => {
+  for (const file of event.target.files) {
+    const body = new FormData();
+    body.append('file', file);
+    try { await open((await api('/documents', { method: 'POST', body })).id); }
+    catch (error) { alert(`${file.name}: ${error.message}`); }
+  }
+  event.target.value = '';
+};
+refresh();
+</script>
+</body>
+</html>
